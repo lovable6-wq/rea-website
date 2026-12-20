@@ -32,7 +32,7 @@ class Log:
         del self.job["log"][:-200]
 
 
-def run_job(jid, url, max_pages, strip_trackers, ignore_robots):
+def run_job(jid, url, max_pages, strip_trackers, ignore_robots, deep_on=True):
     job = JOBS[jid]
     log = Log(job)
     with SLOT:
@@ -57,11 +57,18 @@ def run_job(jid, url, max_pages, strip_trackers, ignore_robots):
             localize(site, url)
             from perfectclone.apis import collect
             apis = collect(site, out / "apis", url, recorded, log=log)
+            deep = None
+            if deep_on:
+                from perfectclone.deep import deep_extract
+                try:
+                    deep = deep_extract([p["url"] for p in pages], out / "deep", log=log)
+                except Exception as e:  # noqa: BLE001
+                    log(f"deep extraction failed: {e}")
             if strip_trackers:
                 strip(site)
             job.update(
                 status="done", pages=saved, assets=fetched, failures=len(failures),
-                external_hosts=external, apis=apis, skipped=[str(s) for s in skipped][:20],
+                external_hosts=external, apis=apis, deep=deep, skipped=[str(s) for s in skipped][:20],
             )
         except BaseException as e:  # noqa: BLE001
             traceback.print_exc()
@@ -151,7 +158,7 @@ class Handler(BaseHTTPRequestHandler):
                     for f in site.rglob("*"):
                         if f.is_file():
                             z.write(f, Path("site") / f.relative_to(site))
-                    for extra in ("apis", "extract"):
+                    for extra in ("apis", "extract", "deep"):
                         for f in (DATA / jid / extra).rglob("*"):
                             if f.is_file():
                                 z.write(f, Path("_" + extra) / f.relative_to(DATA / jid / extra))
@@ -214,7 +221,7 @@ class Handler(BaseHTTPRequestHandler):
         JOBS[jid] = {"status": "queued", "url": url, "log": []}
         threading.Thread(
             target=run_job,
-            args=(jid, url, max_pages, bool(data.get("strip_trackers")), bool(data.get("ignore_robots"))),
+            args=(jid, url, max_pages, bool(data.get("strip_trackers")), bool(data.get("ignore_robots")), data.get("deep", True) is not False),
             daemon=True,
         ).start()
         self.send(202, {"id": jid, "status": "queued", "status_url": f"{self.base()}/api/jobs/{jid}"})
