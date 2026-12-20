@@ -64,11 +64,17 @@ def run_job(jid, url, max_pages, strip_trackers, ignore_robots, deep_on=True):
                     deep = deep_extract([p["url"] for p in pages], out / "deep", log=log)
                 except Exception as e:  # noqa: BLE001
                     log(f"deep extraction failed: {e}")
+            intel = None
+            try:
+                from perfectclone.intel import analyse
+                intel = analyse(url, site, out / "deep", out / "intel", log=log)
+            except Exception as e:  # noqa: BLE001
+                log(f"intel failed: {e}")
             if strip_trackers:
                 strip(site)
             job.update(
                 status="done", pages=saved, assets=fetched, failures=len(failures),
-                external_hosts=external, apis=apis, deep=deep, skipped=[str(s) for s in skipped][:20],
+                external_hosts=external, apis=apis, deep=deep, intel=intel, skipped=[str(s) for s in skipped][:20],
             )
         except BaseException as e:  # noqa: BLE001
             traceback.print_exc()
@@ -158,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                     for f in site.rglob("*"):
                         if f.is_file():
                             z.write(f, Path("site") / f.relative_to(site))
-                    for extra in ("apis", "extract", "deep"):
+                    for extra in ("apis", "extract", "deep", "intel"):
                         for f in (DATA / jid / extra).rglob("*"):
                             if f.is_file():
                                 z.write(f, Path("_" + extra) / f.relative_to(DATA / jid / extra))
