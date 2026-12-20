@@ -61,13 +61,13 @@ def slug(url):
 
 def launch(pw, log=print):
     try:
-        return pw.chromium.launch()
+        return pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
     except Exception as e:
         if "Executable doesn't exist" not in str(e):
             raise
     log("First run: downloading Chromium for Playwright (one time, about 150 MB)...")
     subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
-    return pw.chromium.launch()
+    return pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
 
 
 def crawl(start, max_pages=200, respect_robots=True, extract_dir=None, log=print):

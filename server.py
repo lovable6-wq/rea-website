@@ -1,18 +1,205 @@
-"""Minimal HTTP entrypoint so Railway can run perfectclone as a web service."""
+"""HTTP API + test page for perfectclone. Works from curl, bots, Lovable, anything that can POST JSON."""
+import hmac
+import io
+import json
 import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import shutil
+import sys
+import threading
+import traceback
+import uuid
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
-BODY = b"perfectclone site-cloner is running. Source: https://github.com/eshaangulati123/rea-website (MIT)\n"
+sys.path.insert(0, str(Path(__file__).parent / "src"))
+
+API_KEY = os.environ.get("API_KEY", "")  # optional: if set, POST/download need X-API-Key
+DATA = Path(os.environ.get("DATA_DIR", "/tmp/clones"))
+DATA.mkdir(parents=True, exist_ok=True)
+HTML = (Path(__file__).parent / "static" / "index.html").read_bytes()
+JOBS = {}
+SLOT = threading.Semaphore(int(os.environ.get("MAX_CONCURRENT", "1")))
+
+
+class Log:
+    def __init__(self, job):
+        self.job = job
+
+    def __call__(self, *a):
+        self.job["log"].append(" ".join(str(x) for x in a))
+        del self.job["log"][:-200]
+
+
+def run_job(jid, url, max_pages, strip_trackers, ignore_robots):
+    job = JOBS[jid]
+    log = Log(job)
+    with SLOT:
+        job["status"] = "running"
+        try:
+            from perfectclone.crawl import crawl
+            from perfectclone.edit import localize
+            from perfectclone.mirror import mirror
+            from perfectclone.trackers import strip
+
+            out = DATA / jid
+            site = out / "site"
+            pages, assets, external, skipped = crawl(
+                url, max_pages=max_pages, respect_robots=not ignore_robots, log=log
+            )
+            if not pages:
+                raise RuntimeError("No pages could be loaded. " + (str(skipped[0]) if skipped else ""))
+            log(f"Mirroring {len(pages)} pages")
+            saved, fetched, failures = mirror(pages, assets, site, log=log)
+            localize(site, url)
+            if strip_trackers:
+                strip(site)
+            job.update(
+                status="done", pages=saved, assets=fetched, failures=len(failures),
+                external_hosts=external, skipped=[str(s) for s in skipped][:20],
+            )
+        except BaseException as e:  # noqa: BLE001
+            traceback.print_exc()
+            job.update(status="error", error=f"{type(e).__name__}: {e}")
+
+
+def job_view(jid, base):
+    j = dict(JOBS[jid])
+    j["id"] = jid
+    j["log"] = j["log"][-30:]
+    if j["status"] == "done":
+        j["preview_url"] = f"{base}/preview/{jid}/"
+        j["download_url"] = f"{base}/api/jobs/{jid}/download"
+    return j
 
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(BODY)))
+    protocol_version = "HTTP/1.1"
+
+    def base(self):
+        proto = self.headers.get("X-Forwarded-Proto", "http")
+        return f"{proto}://{self.headers.get('Host', 'localhost')}"
+
+    def send(self, code, body, ctype="application/json", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(BODY)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def authed(self):
+        if not API_KEY:
+            return True
+        key = self.headers.get("X-API-Key") or self.headers.get("Authorization", "").removeprefix("Bearer ")
+        return hmac.compare_digest(key, API_KEY)
+
+    def do_OPTIONS(self):
+        self.send(204, b"", extra={
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, X-API-Key, Authorization",
+        })
+
+    do_HEAD = lambda self: self.do_GET()  # noqa: E731
+
+    def do_GET(self):
+        path = unquote(urlparse(self.path).path)
+        parts = [p for p in path.split("/") if p]
+        if path == "/":
+            return self.send(200, HTML, "text/html; charset=utf-8", {"X-Auth-Required": str(bool(API_KEY)).lower()})
+        if path == "/health":
+            return self.send(200, {"ok": True})
+        if path == "/api" or path == "/api/":
+            return self.send(200, {
+                "service": "perfectclone API", "auth": "X-API-Key header" if API_KEY else "none",
+                "endpoints": {
+                    "POST /api/clone": {"url": "https://example.com", "max_pages": 20, "strip_trackers": False},
+                    "GET /api/jobs/{id}": "status, log, preview_url, download_url",
+                    "GET /api/jobs/{id}/download": "zip of the cloned site",
+                    "GET /preview/{id}/": "browse the clone",
+                },
+            })
+        if parts[:2] == ["api", "jobs"] and len(parts) >= 3:
+            jid = parts[2]
+            if jid not in JOBS:
+                return self.send(404, {"error": "job not found"})
+            if len(parts) == 3:
+                return self.send(200, job_view(jid, self.base()))
+            if len(parts) == 4 and parts[3] == "download":
+                if not self.authed():
+                    return self.send(401, {"error": "invalid API key"})
+                site = DATA / jid / "site"
+                if JOBS[jid]["status"] != "done" or not site.exists():
+                    return self.send(409, {"error": "job not finished"})
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                    for f in site.rglob("*"):
+                        if f.is_file():
+                            z.write(f, f.relative_to(site))
+                return self.send(200, buf.getvalue(), "application/zip",
+                                 {"Content-Disposition": f'attachment; filename="clone-{jid}.zip"'})
+        if parts and parts[0] == "preview" and len(parts) >= 2:
+            return self.preview(parts[1], parts[2:], path.endswith("/"))
+        self.send(404, {"error": "not found"})
+
+    def preview(self, jid, rest, slash):
+        site = (DATA / jid / "site").resolve()
+        if jid not in JOBS or not site.exists():
+            return self.send(404, {"error": "no such clone"})
+        target = (site.joinpath(*rest)).resolve()
+        if site not in target.parents and target != site:
+            return self.send(403, {"error": "forbidden"})
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.is_file() and target.with_suffix(".html").is_file():
+            target = target.with_suffix(".html")
+        if not target.is_file():
+            return self.send(404, {"error": "file not found"})
+        import mimetypes
+        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype.endswith(("javascript", "json")):
+            ctype += "; charset=utf-8"
+        self.send(200, target.read_bytes(), ctype)
+
+    def do_POST(self):
+        if urlparse(self.path).path.rstrip("/") != "/api/clone":
+            return self.send(404, {"error": "not found"})
+        if not self.authed():
+            return self.send(401, {"error": "invalid API key"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(n) or b"{}")
+            url = str(data.get("url", "")).strip()
+            if url and "://" not in url:
+                url = "https://" + url
+            u = urlparse(url)
+            if u.scheme not in ("http", "https") or not u.netloc:
+                return self.send(400, {"error": "'url' must be a valid http(s) URL"})
+            max_pages = max(1, min(int(data.get("max_pages", 20)), int(os.environ.get("MAX_PAGES_LIMIT", "100"))))
+        except (ValueError, TypeError):
+            return self.send(400, {"error": "invalid JSON body"})
+        jid = uuid.uuid4().hex[:12]
+        JOBS[jid] = {"status": "queued", "url": url, "log": []}
+        threading.Thread(
+            target=run_job,
+            args=(jid, url, max_pages, bool(data.get("strip_trackers")), bool(data.get("ignore_robots"))),
+            daemon=True,
+        ).start()
+        self.send(202, {"id": jid, "status": "queued", "status_url": f"{self.base()}/api/jobs/{jid}"})
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
 
 if __name__ == "__main__":
-    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()
+    shutil.rmtree(DATA, ignore_errors=True)
+    DATA.mkdir(parents=True, exist_ok=True)
+    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()

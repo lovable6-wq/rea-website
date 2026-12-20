@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>perfectclone API</title>
+<style>
+body{font:15px system-ui,sans-serif;background:#0f1115;color:#e6e6e6;margin:0}
+main{max-width:760px;margin:0 auto;padding:32px 20px}
+h1{font-size:22px}input,button{font:inherit;padding:10px 12px;border-radius:8px;border:1px solid #333;background:#181b22;color:inherit}
+input[type=url],input[type=password]{width:100%;box-sizing:border-box;margin-bottom:10px}
+button{background:#7c5cff;border-color:#7c5cff;cursor:pointer}button:disabled{opacity:.5}
+.row{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+pre{background:#181b22;padding:12px;border-radius:8px;overflow:auto;max-height:260px;white-space:pre-wrap}
+a{color:#9d86ff}code{background:#181b22;padding:2px 5px;border-radius:4px}.box{margin-top:20px}
+</style></head><body><main>
+<h1>perfectclone API</h1>
+<p>Pega un link, clona el sitio y obtén vista previa o ZIP.</p>
+<input id="url" type="url" placeholder="https://example.com">
+<input id="key" type="password" placeholder="API key (solo si el servidor la exige)">
+<div class="row">
+<label>Páginas máx <input id="max" type="number" value="10" min="1" max="100" style="width:80px"></label>
+<label><input id="strip" type="checkbox"> quitar trackers</label>
+<button id="go">Clonar</button></div>
+<div class="box"><b>Estado:</b> <span id="st">-</span></div>
+<div class="box" id="links"></div>
+<pre id="log"></pre>
+<div class="box"><b>Usar desde un bot / Lovable / curl</b>
+<pre id="doc"></pre></div>
+<script>
+const $=id=>document.getElementById(id), B=location.origin;
+$("doc").textContent=`curl -X POST ${B}/api/clone \\
+  -H "Content-Type: application/json" -H "X-API-Key: TU_KEY" \\
+  -d '{"url":"https://example.com","max_pages":10}'
+# -> {"id":"abc","status_url":"..."}
+curl ${B}/api/jobs/abc     # status, preview_url, download_url`;
+const H=()=>{const h={"Content-Type":"application/json"};if($("key").value)h["X-API-Key"]=$("key").value;return h};
+$("go").onclick=async()=>{
+ $("go").disabled=true;$("links").innerHTML="";$("log").textContent="";$("st").textContent="enviando...";
+ try{
+  const r=await fetch("/api/clone",{method:"POST",headers:H(),body:JSON.stringify({url:$("url").value,max_pages:+$("max").value,strip_trackers:$("strip").checked})});
+  const j=await r.json(); if(!r.ok) throw new Error(j.error||r.status);
+  for(;;){
+   const s=await (await fetch("/api/jobs/"+j.id)).json();
+   $("st").textContent=s.status;$("log").textContent=(s.log||[]).join("\n");
+   if(s.status=="done"){$("links").innerHTML=`${s.pages} páginas, ${s.assets} archivos · <a href="${s.preview_url}" target="_blank">Ver clon</a> · <a href="${s.download_url}" id="dl">Descargar ZIP</a>`;
+     $("dl").onclick=async e=>{if(!$("key").value)return;e.preventDefault();const b=await (await fetch(s.download_url,{headers:H()})).blob();const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="clone.zip";a.click()};break}
+   if(s.status=="error"){$("st").textContent="error: "+s.error;break}
+   await new Promise(r=>setTimeout(r,1500));
+  }
+ }catch(e){$("st").textContent="error: "+e.message}
+ $("go").disabled=false};
+</script></main></body></html>
