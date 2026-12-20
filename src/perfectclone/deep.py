@@ -85,7 +85,8 @@ def deep_extract(urls, out_dir, max_pages=15, clicks=30, log=print):
 
     with sync_playwright() as pw:
         browser = launch(pw, log)
-        ctx = browser.new_context(viewport={"width": 1440, "height": 900}, user_agent=UA)
+        ctx = browser.new_context(viewport={"width": 1440, "height": 900}, user_agent=UA,
+                                  record_har_path=str(out / "network.har"), record_har_content="omit")
 
         def guard(route, request):
             if request.method in ("GET", "HEAD", "OPTIONS"):
@@ -177,6 +178,15 @@ def deep_extract(urls, out_dir, max_pages=15, clicks=30, log=print):
                     (d / f"inline-{i}.css").write_text(s)
                 saved_text.extend((f"inline:{name}:{i}", s["text"]) for i, s in enumerate(inline["scripts"]))
                 page.screenshot(path=str(d / "screenshot.png"), full_page=True)
+                for label, w, h in (("tablet", 768, 1024), ("mobile", 390, 844)):
+                    page.set_viewport_size({"width": w, "height": h})
+                    page.wait_for_timeout(400)
+                    page.screenshot(path=str(d / f"screenshot-{label}.png"), full_page=True)
+                page.set_viewport_size({"width": 1440, "height": 900})
+                try:
+                    page.pdf(path=str(d / "page.pdf"))
+                except Exception:
+                    pass
                 summary["pages"] += 1
             except Exception as e:
                 log(f"  deep failed on {url}: {str(e).splitlines()[0]}")
@@ -206,6 +216,7 @@ def deep_extract(urls, out_dir, max_pages=15, clicks=30, log=print):
                         break
                 except Exception:
                     pass
+        ctx.close()
         browser.close()
 
     (out / "index.json").write_text(json.dumps(index, indent=2))
