@@ -45,29 +45,36 @@ def run_job(jid, url, max_pages, strip_trackers, ignore_robots):
 
             out = DATA / jid
             site = out / "site"
+            recorded = []
             pages, assets, external, skipped = crawl(
-                url, max_pages=max_pages, respect_robots=not ignore_robots, log=log
+                url, max_pages=max_pages, respect_robots=not ignore_robots, log=log,
+                extract_dir=out / "extract", api_log=recorded,
             )
             if not pages:
                 raise RuntimeError("No pages could be loaded. " + (str(skipped[0]) if skipped else ""))
             log(f"Mirroring {len(pages)} pages")
             saved, fetched, failures = mirror(pages, assets, site, log=log)
             localize(site, url)
+            from perfectclone.apis import collect
+            apis = collect(site, out / "apis", url, recorded, log=log)
             if strip_trackers:
                 strip(site)
             job.update(
                 status="done", pages=saved, assets=fetched, failures=len(failures),
-                external_hosts=external, skipped=[str(s) for s in skipped][:20],
+                external_hosts=external, apis=apis, skipped=[str(s) for s in skipped][:20],
             )
         except BaseException as e:  # noqa: BLE001
             traceback.print_exc()
             job.update(status="error", error=f"{type(e).__name__}: {e}")
 
 
-def job_view(jid, base):
+def job_view(jid, base, full=False):
     j = dict(JOBS[jid])
     j["id"] = jid
     j["log"] = j["log"][-30:]
+    if j.get("apis") and not full:
+        j["apis_count"] = len(j["apis"])
+        j["apis"] = j["apis"][:100]
     if j["status"] == "done":
         j["preview_url"] = f"{base}/preview/{jid}/"
         j["download_url"] = f"{base}/api/jobs/{jid}/download"
@@ -143,14 +150,30 @@ class Handler(BaseHTTPRequestHandler):
                 with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
                     for f in site.rglob("*"):
                         if f.is_file():
-                            z.write(f, f.relative_to(site))
+                            z.write(f, Path("site") / f.relative_to(site))
+                    for extra in ("apis", "extract"):
+                        for f in (DATA / jid / extra).rglob("*"):
+                            if f.is_file():
+                                z.write(f, Path("_" + extra) / f.relative_to(DATA / jid / extra))
                 return self.send(200, buf.getvalue(), "application/zip",
                                  {"Content-Disposition": f'attachment; filename="clone-{jid}.zip"'})
         if parts and parts[0] == "preview" and len(parts) >= 2:
-            return self.preview(parts[1], parts[2:], path.endswith("/"))
+            return self.preview(parts[1], parts[2:], path.endswith("/"), set_cookie=True)
+        # Cloned pages reference /static/app.js, /api/services ... from the domain root, so once a
+        # preview is opened, unknown root paths are answered from that clone (cookie).
+        jid = self.cookie_clone()
+        if jid:
+            return self.preview(jid, parts, path.endswith("/"))
         self.send(404, {"error": "not found"})
 
-    def preview(self, jid, rest, slash):
+    def cookie_clone(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "pc_clone" and v in JOBS:
+                return v
+        return None
+
+    def preview(self, jid, rest, slash, set_cookie=False):
         site = (DATA / jid / "site").resolve()
         if jid not in JOBS or not site.exists():
             return self.send(404, {"error": "no such clone"})
@@ -167,7 +190,8 @@ class Handler(BaseHTTPRequestHandler):
         ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype.endswith(("javascript", "json")):
             ctype += "; charset=utf-8"
-        self.send(200, target.read_bytes(), ctype)
+        self.send(200, target.read_bytes(), ctype,
+                  {"Set-Cookie": f"pc_clone={jid}; Path=/; SameSite=Lax"} if set_cookie else None)
 
     def do_POST(self):
         if urlparse(self.path).path.rstrip("/") != "/api/clone":

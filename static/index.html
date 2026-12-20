@@ -22,6 +22,7 @@ a{color:#9d86ff}code{background:#181b22;padding:2px 5px;border-radius:4px}.box{m
 <div class="box"><b>Estado:</b> <span id="st">-</span></div>
 <div class="box" id="links"></div>
 <pre id="log"></pre>
+<div class="box" id="apis"></div>
 <div class="box"><b>Usar desde un bot / Lovable / curl</b>
 <pre id="doc"></pre></div>
 <script>
@@ -33,7 +34,7 @@ $("doc").textContent=`curl -X POST ${B}/api/clone \\
 curl ${B}/api/jobs/abc     # status, preview_url, download_url`;
 const H=()=>{const h={"Content-Type":"application/json"};if($("key").value)h["X-API-Key"]=$("key").value;return h};
 $("go").onclick=async()=>{
- $("go").disabled=true;$("links").innerHTML="";$("log").textContent="";$("st").textContent="enviando...";
+ $("go").disabled=true;$("links").innerHTML="";$("apis").innerHTML="";$("log").textContent="";$("st").textContent="enviando...";
  try{
   const r=await fetch("/api/clone",{method:"POST",headers:H(),body:JSON.stringify({url:$("url").value,max_pages:+$("max").value,strip_trackers:$("strip").checked})});
   const j=await r.json(); if(!r.ok) throw new Error(j.error||r.status);
@@ -42,6 +43,7 @@ $("go").onclick=async()=>{
    $("st").textContent=s.status;$("log").textContent=(s.log||[]).join("\n");
    if(s.status=="done"){$("links").innerHTML=`${s.pages} páginas, ${s.assets} archivos · <a href="${s.preview_url}" target="_blank">Ver clon</a> · <a href="${s.download_url}" id="dl">Descargar ZIP</a>`;
      $("dl").onclick=async e=>{if(!$("key").value)return;e.preventDefault();const b=await (await fetch(s.download_url,{headers:H()})).blob();const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="clone.zip";a.click()};break}
+   if(s.status=="done"&&s.apis){const esc=t=>String(t).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));$("apis").innerHTML=`<b>APIs encontradas (${s.apis_count}):</b><pre>`+s.apis.map(a=>esc((a.method||"?")+" "+a.url+(a.status?" -> "+a.status:"")+(a.note?"  ("+a.note+")":""))).join("\n")+"</pre>"}
    if(s.status=="error"){$("st").textContent="error: "+s.error;break}
    await new Promise(r=>setTimeout(r,1500));
   }
