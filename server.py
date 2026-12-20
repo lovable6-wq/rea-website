@@ -3,9 +3,9 @@ import hmac
 import io
 import json
 import os
-import shutil
 import sys
 import threading
+import time
 import traceback
 import uuid
 import zipfile
@@ -23,20 +23,46 @@ JOBS = {}
 SLOT = threading.Semaphore(int(os.environ.get("MAX_CONCURRENT", "1")))
 
 
+def save(jid):
+    """Persist a job so it survives page closes, restarts and a phone going offline."""
+    try:
+        d = DATA / jid
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / "job.json.tmp"
+        tmp.write_text(json.dumps(JOBS[jid]))
+        tmp.replace(d / "job.json")
+    except OSError:
+        pass
+
+
+def load_jobs():
+    for f in DATA.glob("*/job.json"):
+        try:
+            job = json.loads(f.read_text())
+        except ValueError:
+            continue
+        if job.get("status") in ("queued", "running"):
+            job.update(status="error", error="Interrumpido: el servidor se reinició mientras clonaba. Vuelve a lanzarlo.")
+        JOBS[f.parent.name] = job
+        save(f.parent.name)
+
+
 class Log:
-    def __init__(self, job):
-        self.job = job
+    def __init__(self, job, jid):
+        self.job, self.jid = job, jid
 
     def __call__(self, *a):
         self.job["log"].append(" ".join(str(x) for x in a))
         del self.job["log"][:-200]
+        save(self.jid)
 
 
 def run_job(jid, url, max_pages, strip_trackers, ignore_robots, deep_on=True):
     job = JOBS[jid]
-    log = Log(job)
+    log = Log(job, jid)
     with SLOT:
         job["status"] = "running"
+        save(jid)
         try:
             from perfectclone.crawl import crawl
             from perfectclone.edit import localize
@@ -79,6 +105,7 @@ def run_job(jid, url, max_pages, strip_trackers, ignore_robots, deep_on=True):
         except BaseException as e:  # noqa: BLE001
             traceback.print_exc()
             job.update(status="error", error=f"{type(e).__name__}: {e}")
+        save(jid)
 
 
 def job_view(jid, base, full=False):
@@ -142,11 +169,14 @@ class Handler(BaseHTTPRequestHandler):
                 "service": "perfectclone API", "auth": "X-API-Key header" if API_KEY else "none",
                 "endpoints": {
                     "POST /api/clone": {"url": "https://example.com", "max_pages": 20, "strip_trackers": False},
-                    "GET /api/jobs/{id}": "status, log, preview_url, download_url",
+                    "GET /api/jobs": "recent jobs", "GET /api/jobs/{id}": "status, log, preview_url, download_url",
                     "GET /api/jobs/{id}/download": "zip of the cloned site",
                     "GET /preview/{id}/": "browse the clone",
                 },
             })
+        if parts == ["api", "jobs"]:
+            recent = sorted(JOBS.items(), key=lambda kv: kv[1].get("created", 0), reverse=True)[:30]
+            return self.send(200, [{"id": k, "url": v.get("url"), "status": v["status"], "created": v.get("created", 0)} for k, v in recent])
         if parts[:2] == ["api", "jobs"] and len(parts) >= 3:
             jid = parts[2]
             if jid not in JOBS:
@@ -224,7 +254,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             return self.send(400, {"error": "invalid JSON body"})
         jid = uuid.uuid4().hex[:12]
-        JOBS[jid] = {"status": "queued", "url": url, "log": []}
+        JOBS[jid] = {"status": "queued", "url": url, "log": [], "created": int(time.time())}
+        save(jid)
         threading.Thread(
             target=run_job,
             args=(jid, url, max_pages, bool(data.get("strip_trackers")), bool(data.get("ignore_robots")), data.get("deep", True) is not False),
@@ -237,6 +268,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    shutil.rmtree(DATA, ignore_errors=True)
-    DATA.mkdir(parents=True, exist_ok=True)
+    load_jobs()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()

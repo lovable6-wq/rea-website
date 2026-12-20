@@ -57,6 +57,7 @@ pre{margin:0;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:brea
  background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:14px;color:rgba(255,255,255,.86)}
 pre:empty{display:none}.hide{display:none}
 ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.25);border-radius:9px}
+.rec{display:flex;align-items:center;gap:10px;padding:11px 4px;border-bottom:1px solid rgba(255,255,255,.1);cursor:pointer}.rec:last-child{border:0}.rec span:nth-child(2){flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rec em{font-style:normal;color:var(--muted);font-size:13px}
 @media(max-width:480px){h1{font-size:28px}.card{padding:16px;border-radius:24px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important}}
 </style></head><body>
@@ -82,6 +83,8 @@ pre:empty{display:none}.hide{display:none}
  <pre id="log" style="margin-top:14px"></pre>
 </section>
 
+<section class="card hide" id="recentcard"><h2>Recientes (siguen corriendo en el servidor)</h2><div id="recent"></div></section>
+
 <section class="card hide" id="apicard"><h2>APIs encontradas</h2><div id="apis"></div></section>
 
 <section class="card"><h2>Usar desde un bot, Lovable o curl</h2><pre id="doc" style="max-height:none"></pre></section>
@@ -98,24 +101,48 @@ const esc=t=>String(t).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[
 const LABEL={queued:"En cola",running:"Clonando…",done:"Terminado",error:"Error"};
 function set(status,text){$("dot").className="dot "+status;$("st").textContent=text||LABEL[status]||status;
  $("bar").className="bar "+(status=="running"||status=="queued"?"":status=="done"?"full":"off")}
+const KEY="pc_jobs";
+const mine=()=>{try{return JSON.parse(localStorage.getItem(KEY))||[]}catch{return[]}};
+const remember=id=>localStorage.setItem(KEY,JSON.stringify([id,...mine().filter(x=>x!=id)].slice(0,15)));
+let current=null;
+function show(s){
+ set(s.status);$("log").textContent=(s.log||[]).join("\n");$("log").scrollTop=1e9;
+ if(s.status=="done"){
+  $("links").innerHTML=`<div class="stats">${s.url} · ${s.pages} páginas · ${s.assets} archivos${s.deep?` · ${s.deep.resources} recursos de ${s.deep.hosts.length} hosts`:""}</div>
+   <div class="actions"><a href="${s.preview_url}" target="_blank">Ver clon</a><a href="${s.download_url}" id="dl">Descargar ZIP</a></div>`;
+  $("dl").onclick=async e=>{if(!$("key").value)return;e.preventDefault();const b=await (await fetch(s.download_url,{headers:H()})).blob();const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="clone.zip";a.click()};
+  if(s.apis&&s.apis.length){$("apicard").classList.remove("hide");$("apis").innerHTML=`<pre>`+s.apis.map(a=>esc((a.method||"?")+" "+a.url+(a.status?" → "+a.status:"")+(a.note?"  ("+a.note+")":""))).join("\n")+`</pre>`}
+ }
+ if(s.status=="error")set("error","Error: "+s.error);
+}
+async function follow(id){
+ current=id;$("links").innerHTML="";$("apicard").classList.add("hide");
+ for(;;){
+  let s;
+  try{const r=await fetch("/api/jobs/"+id);if(r.status==404){set("error","Ese trabajo ya no existe en el servidor");break}s=await r.json()}
+  catch{set("running","Sin conexión… reintentando");await new Promise(r=>setTimeout(r,3000));if(current!=id)return;continue}
+  if(current!=id)return;
+  show(s);
+  if(s.status=="done"||s.status=="error")break;
+  await new Promise(r=>setTimeout(r,1500));
+ }
+ if(current==id)$("go").disabled=false;
+ recents();
+}
+async function recents(){
+ const out=[];
+ for(const id of mine()){try{const r=await fetch("/api/jobs/"+id);if(r.ok){const j=await r.json();out.push(`<a class="rec" data-id="${id}"><span class="dot ${j.status}"></span><span>${esc(j.url)}</span><em>${LABEL[j.status]||j.status}</em></a>`)}}catch{}}
+ $("recent").innerHTML=out.join("");$("recentcard").classList.toggle("hide",!out.length);
+ document.querySelectorAll(".rec").forEach(a=>a.onclick=()=>{$("go").disabled=true;follow(a.dataset.id)});
+}
 $("go").onclick=async()=>{
- $("go").disabled=true;$("links").innerHTML="";$("log").textContent="";$("apicard").classList.add("hide");$("apis").innerHTML="";set("queued","Enviando…");
+ $("go").disabled=true;$("links").innerHTML="";$("log").textContent="";$("apicard").classList.add("hide");set("queued","Enviando…");
  try{
   const r=await fetch("/api/clone",{method:"POST",headers:H(),body:JSON.stringify({url:$("url").value,max_pages:+$("max").value,strip_trackers:$("strip").checked,deep:$("deep").checked})});
   const j=await r.json(); if(!r.ok) throw new Error(j.error||r.status);
-  for(;;){
-   const s=await (await fetch("/api/jobs/"+j.id)).json();
-   set(s.status);$("log").textContent=(s.log||[]).join("\n");$("log").scrollTop=1e9;
-   if(s.status=="done"){
-    $("links").innerHTML=`<div class="stats">${s.pages} páginas · ${s.assets} archivos${s.deep?` · ${s.deep.resources} recursos de ${s.deep.hosts.length} hosts`:""}</div>
-     <div class="actions"><a href="${s.preview_url}" target="_blank">Ver clon</a><a href="${s.download_url}" id="dl">Descargar ZIP</a></div>`;
-    $("dl").onclick=async e=>{if(!$("key").value)return;e.preventDefault();const b=await (await fetch(s.download_url,{headers:H()})).blob();const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="clone.zip";a.click()};
-    if(s.apis&&s.apis.length){$("apicard").classList.remove("hide");$("apis").innerHTML=`<pre>`+s.apis.map(a=>esc((a.method||"?")+" "+a.url+(a.status?" → "+a.status:"")+(a.note?"  ("+a.note+")":""))).join("\n")+`</pre>`}
-    break}
-   if(s.status=="error"){set("error","Error: "+s.error);break}
-   await new Promise(r=>setTimeout(r,1500));
-  }
- }catch(e){set("error","Error: "+e.message)}
- $("go").disabled=false};
+  remember(j.id);await follow(j.id);
+ }catch(e){set("error","Error: "+e.message);$("go").disabled=false}};
+// Al volver a la página (o reabrir el navegador) se retoma el último trabajo: el servidor sigue clonando aunque se cierre.
+(async()=>{await recents();const last=mine()[0];if(last){$("go").disabled=true;follow(last)}})();
 $("url").addEventListener("keydown",e=>{if(e.key=="Enter")$("go").click()});
 </script></body></html>
