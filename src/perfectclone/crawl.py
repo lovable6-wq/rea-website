@@ -70,7 +70,7 @@ def launch(pw, log=print):
     return pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
 
 
-def crawl(start, max_pages=200, respect_robots=True, extract_dir=None, log=print):
+def crawl(start, max_pages=200, respect_robots=True, extract_dir=None, log=print, api_log=None):
     """Visit same-site pages breadth-first. Returns (pages, asset_urls, external_hosts, skipped)."""
     host = host_of(start)
     first = page_key(start, host)
@@ -109,6 +109,21 @@ def crawl(start, max_pages=200, respect_robots=True, extract_dir=None, log=print
             u = resp.url
             if not u.startswith("http"):
                 return
+            if api_log is not None and resp.request.resource_type in ("fetch", "xhr"):
+                try:
+                    rq = resp.request
+                    ct = resp.headers.get("content-type", "")
+                    body = None
+                    if any(t in ct for t in ("json", "text", "xml")):
+                        body = resp.text()[:200000]
+                    api_log.append({
+                        "method": rq.method, "url": u, "status": resp.status, "content_type": ct,
+                        "request_body": rq.post_data, "response": body,
+                        "request_headers": {k: v for k, v in rq.headers.items()
+                                            if k.lower() not in ("cookie", "authorization", "user-agent")},
+                    })
+                except Exception:
+                    pass
             if host_of(u) != host:
                 external.add(urlparse(u).netloc)
             elif resp.request.resource_type != "document":
