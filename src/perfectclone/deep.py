@@ -144,15 +144,30 @@ def deep_extract(urls, out_dir, max_pages=15, clicks=30, log=print):
                 page.evaluate(SCROLL_JS)
                 page.wait_for_timeout(500)
                 name = re.sub(r"[^\w.-]+", "_", urlparse(url).path.strip("/") or "index")[:80]
+                d = pages_root / name
+                (d / "states").mkdir(parents=True, exist_ok=True)
+                body_text = lambda: page.evaluate("document.body ? document.body.innerText : ''")  # noqa: E731
+                base_text = body_text()
+                links_seen = set(page.eval_on_selector_all("a[href]", "as => as.map(a => a.href)"))
+                new_links = set()
                 labels = page.evaluate(CLICKABLES)
-                clicked = []
+                clicked, states = [], []
                 for i, label in enumerate(labels[:clicks]):
                     if DANGEROUS.search(label):
                         continue
                     try:
+                        before = body_text()
                         page.locator(f'[data-pc-i="{i}"]').first.click(timeout=1500, no_wait_after=True)
-                        page.wait_for_timeout(350)
+                        page.wait_for_timeout(450)
                         clicked.append(label)
+                        after = body_text()
+                        if after != before and page.url.split("#")[0] == url.split("#")[0]:
+                            tag = f"{len(states):02d}-{re.sub(chr(92) + 'W+', '_', label)[:30] or 'item'}"
+                            added = [ln for ln in after.splitlines() if ln.strip() and ln not in before]
+                            (d / "states" / f"{tag}.txt").write_text("\n".join(added))
+                            page.screenshot(path=str(d / "states" / f"{tag}.png"))
+                            states.append({"clicked": label, "new_text_lines": len(added), "file": f"states/{tag}.txt"})
+                        new_links |= set(page.eval_on_selector_all("a[href]", "as => as.map(a => a.href)")) - links_seen
                         if urlparse(page.url).netloc != urlparse(url).netloc or page.url.split("#")[0] != url.split("#")[0]:
                             page.goto(url, wait_until="domcontentloaded", timeout=30000)
                             page.evaluate(CLICKABLES)
@@ -160,16 +175,28 @@ def deep_extract(urls, out_dir, max_pages=15, clicks=30, log=print):
                             page.keyboard.press("Escape")
                     except Exception:
                         continue
+                # Dropdowns (language, region): record what each option shows.
+                for si in range(min(page.locator("select:visible").count(), 5)):
+                    sel = page.locator("select:visible").nth(si)
+                    try:
+                        opts = sel.evaluate("e => [...e.options].map(o => o.value)")
+                        for v in opts[:12]:
+                            sel.select_option(v, timeout=1500)
+                            page.wait_for_timeout(500)
+                            tag = f"select{si}-{re.sub(chr(92) + 'W+', '_', v)[:20]}"
+                            (d / "states" / f"{tag}.txt").write_text(body_text())
+                            states.append({"select": si, "value": v, "file": f"states/{tag}.txt"})
+                    except Exception:
+                        continue
                 summary["clicked"] += len(clicked)
                 page.wait_for_timeout(500)
                 info = {
-                    "url": url, "final_url": page.url, "title": page.title(), "clicked": clicked,
+                    "url": url, "final_url": page.url, "title": page.title(), "clicked": clicked, "states": states,
+                    "links_after_interaction": sorted(new_links)[:200],
                     "storage": page.evaluate(STORAGE_JS),
                     "cookies": [{k: c[k] for k in ("name", "domain", "path", "httpOnly", "secure")} for c in ctx.cookies()],
                 }
                 inline = page.evaluate(INLINE_JS)
-                d = pages_root / name
-                d.mkdir(parents=True, exist_ok=True)
                 (d / "rendered.html").write_text(page.content())
                 (d / "info.json").write_text(json.dumps(info, indent=2, ensure_ascii=False))
                 for i, s in enumerate(inline["scripts"]):
