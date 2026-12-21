@@ -70,12 +70,31 @@ def launch(pw, log=print):
     return pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
 
 
-def crawl(start, max_pages=200, respect_robots=True, extract_dir=None, log=print, api_log=None):
+def crawl(start, max_pages=200, respect_robots=True, extract_dir=None, log=print, api_log=None, state_path=None, budget=None):
     """Visit same-site pages breadth-first. Returns (pages, asset_urls, external_hosts, skipped)."""
     host = host_of(start)
     first = page_key(start, host)
     queue, seen = deque([first]), {first}
     pages, assets, external, skipped = [], set(), set(), []
+    fresh = True
+    if state_path and Path(state_path).exists():
+        # Resuming a crawl that was split into runs (or stopped because it used too much memory).
+        st = json.loads(Path(state_path).read_text())
+        queue, seen = deque(st["queue"]), set(st["seen"])
+        pages, assets, external, skipped = st["pages"], set(st["assets"]), set(st["external"]), st["skipped"]
+        fresh = False
+        if api_log is not None:
+            api_log.extend(st.get("api", []))
+
+    def checkpoint(finished):
+        if state_path:
+            tmp = Path(str(state_path) + ".tmp")
+            tmp.write_text(json.dumps({
+                "queue": list(queue), "seen": sorted(seen), "pages": pages, "assets": sorted(assets),
+                "external": sorted(external), "skipped": skipped, "finished": finished,
+                "api": api_log or [],
+            }))
+            tmp.replace(state_path)
     if extract_dir:
         Path(extract_dir).mkdir(parents=True, exist_ok=True)
 
@@ -94,7 +113,7 @@ def crawl(start, max_pages=200, respect_robots=True, extract_dir=None, log=print
         r = get(urljoin(start, "/robots.txt"))
         robots.parse(r.text().splitlines() if r else [])
         sitemaps = re.findall(r"(?im)^sitemap:\s*(\S+)", r.text()) if r else []
-        for sm in sitemaps or [urljoin(start, "/sitemap.xml")]:
+        for sm in (sitemaps or [urljoin(start, "/sitemap.xml")]) if fresh else []:
             s = get(urljoin(start, sm))
             if s:
                 for loc in re.findall(r"<loc>\s*(.*?)\s*</loc>", s.text()):
@@ -131,8 +150,10 @@ def crawl(start, max_pages=200, respect_robots=True, extract_dir=None, log=print
 
         page.on("response", on_response)
 
-        while queue and len(pages) < max_pages:
+        ran = 0
+        while queue and len(pages) < max_pages and (budget is None or ran < budget):
             url = queue.popleft()
+            ran += 1
             if respect_robots and not robots.can_fetch("perfectclone", url):
                 skipped.append({"url": url, "reason": "robots.txt"})
                 continue
@@ -171,6 +192,8 @@ def crawl(start, max_pages=200, respect_robots=True, extract_dir=None, log=print
                 if u and u not in seen:
                     seen.add(u)
                     queue.append(u)
+            checkpoint(False)
 
         browser.close()
+    checkpoint(not queue or len(pages) >= max_pages)
     return pages, assets, sorted(external), skipped

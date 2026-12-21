@@ -9,6 +9,7 @@ blocked and recorded, so extracting a site never changes anything on it.
 """
 import json
 import re
+import time
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -79,14 +80,25 @@ def deep_extract(urls, out_dir, max_pages=15, clicks=30, log=print):
     res_root, src_root, pages_root = out / "resources", out / "sources", out / "pages"
     for d in (res_root, src_root, pages_root):
         d.mkdir(parents=True, exist_ok=True)
-    index, blocked, sockets, maps_done = {}, [], set(), set()
-    total = [0]
-    summary = {"resources": 0, "source_files": 0, "pages": 0, "clicked": 0, "blocked_writes": 0}
+    # Chunked runs call this several times on the same folder: continue from what is saved.
+    def prev(name, default):
+        try:
+            return json.loads((out / name).read_text())
+        except (OSError, ValueError):
+            return default
+
+    index, blocked = prev("index.json", {}), prev("blocked_writes.json", [])
+    sockets, maps_done = set(prev("websockets.json", [])), set()
+    old = prev("summary.json", {})
+    total = [int(old.get("bytes", 0))]
+    summary = {"resources": 0, "source_files": old.get("source_files", 0), "pages": old.get("pages", 0),
+               "clicked": old.get("clicked", 0), "blocked_writes": 0}
+    har = out / f"network-{int(time.time())}.har"
 
     with sync_playwright() as pw:
         browser = launch(pw, log)
         ctx = browser.new_context(viewport={"width": 1440, "height": 900}, user_agent=UA,
-                                  record_har_path=str(out / "network.har"), record_har_content="omit")
+                                  record_har_path=str(har), record_har_content="omit")
 
         def guard(route, request):
             if request.method in ("GET", "HEAD", "OPTIONS"):
@@ -116,8 +128,8 @@ def deep_extract(urls, out_dir, max_pages=15, clicks=30, log=print):
             ct = resp.headers.get("content-type", "")
             if dest.is_dir():
                 dest = dest / "index"
-            dest.parent.mkdir(parents=True, exist_ok=True)
             try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(body)
             except OSError:
                 return

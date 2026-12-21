@@ -20,6 +20,7 @@ DATA = Path(os.environ.get("DATA_DIR", "/tmp/clones"))
 DATA.mkdir(parents=True, exist_ok=True)
 HTML = (Path(__file__).parent / "static" / "index.html").read_bytes()
 JOBS = {}
+RESUME = []
 SLOT = threading.Semaphore(int(os.environ.get("MAX_CONCURRENT", "1")))
 
 
@@ -41,10 +42,16 @@ def load_jobs():
             job = json.loads(f.read_text())
         except ValueError:
             continue
+        jid = f.parent.name
         if job.get("status") in ("queued", "running"):
-            job.update(status="error", error="Interrumpido: el servidor se reinició mientras clonaba. Vuelve a lanzarlo.")
-        JOBS[f.parent.name] = job
-        save(f.parent.name)
+            if job.get("params"):  # continue from the last checkpoint
+                job.update(status="queued")
+                job["log"].append("Servidor reiniciado: reanudando desde el último punto guardado")
+                RESUME.append(jid)
+            else:
+                job.update(status="error", error="Interrumpido: el servidor se reinició mientras clonaba. Vuelve a lanzarlo.")
+        JOBS[jid] = job
+        save(jid)
 
 
 class Log:
@@ -57,50 +64,188 @@ class Log:
         save(self.jid)
 
 
-def run_job(jid, url, max_pages, strip_trackers, ignore_robots, deep_on=True):
+# ---- chunked, supervised execution -------------------------------------------------------------
+# Each phase runs as its own process. A watchdog watches the whole process tree (Chromium included);
+# if it eats the machine it is killed and the work is retried in smaller pieces. There is no
+# overall time limit: a job takes as long as it takes.
+SRC = str(Path(__file__).parent / "src")
+CLK, NCPU, PAGE = os.sysconf("SC_CLK_TCK"), os.cpu_count() or 1, os.sysconf("SC_PAGE_SIZE")
+DEEP_BATCH = int(os.environ.get("DEEP_BATCH", "3"))
+CPU_LIMIT_SECS = int(os.environ.get("CPU_LIMIT_SECS", "120"))   # saturated this long -> stop and split
+CRAWL_BATCH = int(os.environ.get("CRAWL_BATCH", "5"))
+COOLDOWN = int(os.environ.get("COOLDOWN_SECS", "10"))
+
+
+def mem_limit_mb():
+    if os.environ.get("MAX_RSS_MB"):
+        return int(os.environ["MAX_RSS_MB"])
+    total = 0
+    try:
+        v = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        total = int(v) // 2**20 if v.isdigit() else 0
+    except OSError:
+        pass
+    if not total:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal"):
+                total = int(line.split()[1]) // 1024
+                break
+    return int(total * 0.75) or 1500
+
+
+def tree_usage(root):
+    """(memory MB, cpu ticks) of a process and all its descendants."""
+    kids, info = {}, {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            f = Path(f"/proc/{d}/stat").read_text()
+            r = f[f.rindex(")") + 2:].split()
+            pid, ppid = int(d), int(r[1])
+            info[pid] = (int(r[11]) + int(r[12]), int(r[21]) * PAGE)
+            kids.setdefault(ppid, []).append(pid)
+        except (OSError, ValueError, IndexError):
+            continue
+    mem = ticks = 0
+    todo = [root]
+    while todo:
+        pid = todo.pop()
+        t, rss = info.get(pid, (0, 0))
+        ticks += t
+        try:  # PSS counts memory shared between Chromium processes once
+            for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+                if line.startswith("Pss:"):
+                    rss = int(line.split()[1]) * 1024
+                    break
+        except OSError:
+            pass
+        mem += rss
+        todo += kids.get(pid, [])
+    return mem // 2**20, ticks
+
+
+def run_phase(jid, args, log):
+    """Run one worker phase. Returns 'ok', 'killed' (too heavy) or 'failed'."""
+    import signal
+    import subprocess
+
+    env = dict(os.environ, PYTHONPATH=SRC, PYTHONUNBUFFERED="1")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "perfectclone.worker", args[0], str(DATA / jid), *map(str, args[1:])],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, start_new_session=True,
+    )
+    threading.Thread(target=lambda: [log(ln.rstrip()) for ln in proc.stdout], daemon=True).start()
+    limit, last, last_t, saturated, killed = mem_limit_mb(), 0, time.time(), 0.0, None
+    while proc.poll() is None:
+        time.sleep(2)
+        try:
+            mem, ticks = tree_usage(proc.pid)
+        except OSError:
+            continue
+        now = time.time()
+        cpu = max(0, ticks - last) / (CLK * NCPU * (now - last_t)) if last else 0
+        saturated = saturated + (now - last_t) if cpu >= 0.95 else (0 if cpu < 0.8 else saturated)
+        last, last_t = max(ticks, last), now
+        if mem > limit:
+            killed = f"memoria {mem} MB > límite {limit} MB"
+        elif saturated >= CPU_LIMIT_SECS:
+            killed = f"CPU al máximo durante {int(saturated)} s"
+        if killed:
+            log(f"  Parando el proceso: {killed}")
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+            return "killed"
+    return "ok" if proc.returncode == 0 else "failed"
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def run_job(jid):
     job = JOBS[jid]
     log = Log(job, jid)
+    params, out = job["params"], DATA / jid
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "params.json").write_text(json.dumps(params))
     with SLOT:
         job["status"] = "running"
         save(jid)
         try:
-            from perfectclone.crawl import crawl
-            from perfectclone.edit import localize
-            from perfectclone.mirror import mirror
-            from perfectclone.trackers import strip
-
-            out = DATA / jid
-            site = out / "site"
-            recorded = []
-            pages, assets, external, skipped = crawl(
-                url, max_pages=max_pages, respect_robots=not ignore_robots, log=log,
-                extract_dir=out / "extract", api_log=recorded,
-            )
-            if not pages:
-                raise RuntimeError("No pages could be loaded. " + (str(skipped[0]) if skipped else ""))
-            log(f"Mirroring {len(pages)} pages")
-            saved, fetched, failures = mirror(pages, assets, site, log=log)
-            localize(site, url)
-            from perfectclone.apis import collect
-            apis = collect(site, out / "apis", url, recorded, log=log)
-            deep = None
-            if deep_on:
-                from perfectclone.deep import deep_extract
-                try:
-                    deep = deep_extract([p["url"] for p in pages], out / "deep", log=log)
-                except Exception as e:  # noqa: BLE001
-                    log(f"deep extraction failed: {e}")
-            intel = None
-            try:
-                from perfectclone.intel import analyse
-                intel = analyse(url, site, out / "deep", out / "intel", log=log)
-            except Exception as e:  # noqa: BLE001
-                log(f"intel failed: {e}")
-            if strip_trackers:
-                strip(site)
+            if job.get("phase", "crawl") == "crawl":
+                state, fails = out / "crawl_state.json", 0
+                job.setdefault("crawl_batch", CRAWL_BATCH)
+                while not read_json(state, {}).get("finished"):
+                    done = len(read_json(state, {}).get("pages", []))
+                    log(f"Rastreo: {done} páginas listas (lote de {job['crawl_batch']})")
+                    r = run_phase(jid, ["crawl", job["crawl_batch"]], log)
+                    if r == "ok":
+                        fails = 0
+                    elif r == "failed" and not state.exists():
+                        raise RuntimeError("; ".join(job["log"][-2:]) or "crawl failed")
+                    elif job["crawl_batch"] > 1:
+                        job["crawl_batch"] = max(1, job["crawl_batch"] // 2)
+                        log(f"  Lote demasiado pesado: sigo en lotes de {job['crawl_batch']}")
+                        time.sleep(COOLDOWN)
+                    else:
+                        fails += 1
+                        if fails >= 3:  # give up on the page at the head of the queue
+                            st = read_json(state, {"queue": [], "skipped": []})
+                            if st.get("queue"):
+                                bad = st["queue"].pop(0)
+                                st["skipped"].append({"url": bad, "reason": "demasiado pesada para esta máquina"})
+                                state.write_text(json.dumps(st))
+                                log(f"  Salto {bad} tras 3 intentos")
+                            fails = 0
+                        time.sleep(COOLDOWN)
+                    save(jid)
+                if not read_json(state, {}).get("pages"):
+                    sk = read_json(state, {}).get("skipped") or [""]
+                    raise RuntimeError(f"No pages could be loaded. {sk[0]}")
+                if run_phase(jid, ["mirror"], log) != "ok":
+                    raise RuntimeError("; ".join(job["log"][-2:]) or "mirror failed")
+                job.update(phase="deep" if params.get("deep", True) else "intel", deep_next=0, batch=DEEP_BATCH)
+                save(jid)
+            pages = read_json(out / "pages.json", [])
+            if job["phase"] == "deep":
+                skipped_pages, fails = job.setdefault("skipped_pages", []), 0
+                while job["deep_next"] < len(pages):
+                    n, batch = job["deep_next"], job["batch"]
+                    log(f"Extracción profunda: páginas {n + 1}-{min(n + batch, len(pages))} de {len(pages)} (lote de {batch})")
+                    r = run_phase(jid, ["deep", n, batch], log)
+                    if r == "ok":
+                        job.update(deep_next=n + batch)
+                        fails = 0
+                    elif batch > 1:
+                        job["batch"] = max(1, batch // 2)
+                        log(f"  Lote demasiado pesado: sigo en lotes de {job['batch']}")
+                        time.sleep(COOLDOWN)
+                    else:
+                        fails += 1
+                        if fails >= 3:
+                            log(f"  Salto la página {pages[n]} tras 3 intentos")
+                            skipped_pages.append(pages[n])
+                            job.update(deep_next=n + 1)
+                            fails = 0
+                        time.sleep(COOLDOWN * fails or COOLDOWN)
+                    save(jid)
+                job["phase"] = "intel"
+                save(jid)
+            if job["phase"] == "intel":
+                run_phase(jid, ["intel"], log)
+            res = read_json(out / "result.json", {})
             job.update(
-                status="done", pages=saved, assets=fetched, failures=len(failures),
-                external_hosts=external, apis=apis, deep=deep, intel=intel, skipped=[str(s) for s in skipped][:20],
+                status="done", phase="done", pages=res.get("pages"), assets=res.get("assets"),
+                failures=res.get("failures"), external_hosts=res.get("external_hosts"), apis=res.get("apis"),
+                skipped=res.get("skipped"), deep=read_json(out / "deep" / "summary.json"),
+                intel=read_json(out / "intel_summary.json"),
             )
         except BaseException as e:  # noqa: BLE001
             traceback.print_exc()
@@ -110,6 +255,7 @@ def run_job(jid, url, max_pages, strip_trackers, ignore_robots, deep_on=True):
 
 def job_view(jid, base, full=False):
     j = dict(JOBS[jid])
+    j.pop("params", None)
     j["id"] = jid
     j["log"] = j["log"][-30:]
     if j.get("apis") and not full:
@@ -254,13 +400,11 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             return self.send(400, {"error": "invalid JSON body"})
         jid = uuid.uuid4().hex[:12]
-        JOBS[jid] = {"status": "queued", "url": url, "log": [], "created": int(time.time())}
+        JOBS[jid] = {"status": "queued", "url": url, "log": [], "created": int(time.time()), "phase": "crawl",
+                     "params": {"url": url, "max_pages": max_pages, "strip_trackers": bool(data.get("strip_trackers")),
+                                "ignore_robots": bool(data.get("ignore_robots")), "deep": data.get("deep", True) is not False}}
         save(jid)
-        threading.Thread(
-            target=run_job,
-            args=(jid, url, max_pages, bool(data.get("strip_trackers")), bool(data.get("ignore_robots")), data.get("deep", True) is not False),
-            daemon=True,
-        ).start()
+        threading.Thread(target=run_job, args=(jid,), daemon=True).start()
         self.send(202, {"id": jid, "status": "queued", "status_url": f"{self.base()}/api/jobs/{jid}"})
 
     def log_message(self, fmt, *args):
@@ -269,4 +413,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     load_jobs()
+    for _jid in RESUME:
+        threading.Thread(target=run_job, args=(_jid,), daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler).serve_forever()
